@@ -1,4 +1,4 @@
-# 3. Дизайн системы SupplyLink (версия 0.1)
+# 3. Дизайн системы SupplyLink (версия 0.2: бэкенд на Java)
 
 > Документ описывает, *как* будут реализованы требования из [`02-requirements.md`](02-requirements.md). Пометка **[Допущение]** — наше решение, которое нужно подтвердить командой или руководителем. Диаграммы в формате Mermaid отображаются прямо на GitHub.
 
@@ -7,12 +7,15 @@
 | Слой | Выбор | Альтернатива | Обоснование |
 |------|-------|--------------|-------------|
 | Фронтенд | **React + TypeScript**, Vite, библиотека графиков Recharts, i18n (react-i18next) | — | Указано в презентации; большая экосистема, поддержка KZ/RU через i18n |
-| Бэкенд API | **Python 3.12 + FastAPI** **[Допущение]** | Java + Spring Boot | Один язык с ML (pandas, scikit-learn, XGBoost) → нет отдельного сервиса-переводчика, меньше кода для команды из 4 человек; автоматическая документация OpenAPI. Java оправдана, если DE-участник сильнее в Java |
-| Фоновые задачи | Celery (или RQ) + Redis | APScheduler | Ночной пересчёт прогнозов, загрузка погоды, обработка импорта не блокируют API |
+| Бэкенд API | **Java 21 + Spring Boot 3** (Spring Web, Spring Security, Spring Data JPA, Bean Validation) | Python + FastAPI | Решение команды: бэкенд на Java. Spring Security даёт готовые JWT, RBAC, защиту от CSRF; строгая типизация и привычный стек для DE |
+| Миграции БД | Flyway | Liquibase | SQL-миграции хранятся в репозитории вместе с кодом |
+| Импорт файлов | Apache POI (XLSX), OpenCSV / Apache Commons CSV | — | Стандартные Java-библиотеки, POI умеет потоковое чтение больших файлов |
+| Фоновые задачи | Spring `@Scheduled` + `@Async`, ShedLock (чтобы задача не запускалась дважды) | Quartz, очередь RabbitMQ | Для MVP хватает планировщика Spring и таблицы заданий `job`; отдельный брокер сообщений не нужен **[Допущение]** |
+| ML-сервис | **Python 3.12 + FastAPI**, pandas, scikit-learn, **XGBoost / LightGBM**, statsmodels | ONNX-модель внутри Java | Библиотеки ML есть только в Python, поэтому прогноз — отдельный небольшой внутренний сервис. FastAPI здесь — минимальная HTTP-обёртка для вызова из Java. См. раздел 3.6 |
 | БД | **PostgreSQL 16** | — | Указано в презентации; транзакции, Row-Level Security для изоляции тенантов, JSONB для параметров моделей |
-| ML | pandas, scikit-learn, **XGBoost / LightGBM**, statsmodels | Prophet | См. раздел 3.6 |
 | Погода | **Open-Meteo API** (архив + прогноз на 16 дней, без ключа) **[Допущение]** | OpenWeatherMap, Visual Crossing | Бесплатный архив погоды для обучения и прогноз для предсказания; для коммерческого использования нужен платный тариф |
 | Праздники РК | Собственная таблица `holiday` + первоначальное заполнение из официального списка (Закон РК «О праздниках в РК») | Библиотека `holidays` (Python) | Переносы выходных объявляются постановлением правительства ежегодно — нужна возможность ручной правки |
+| Документация API | springdoc-openapi (Swagger UI) | — | Фронтенд и бэкенд договариваются по одной OpenAPI-спецификации |
 | Инфраструктура | Docker, docker compose, Nginx (TLS), GitHub Actions (CI) | Kubernetes | Достаточно для MVP и пилота |
 | Хранилище файлов | Локальный том / S3-совместимое (MinIO) | — | Исходные файлы импорта хранятся 30 дней для разбора ошибок |
 
@@ -22,38 +25,44 @@
 flowchart LR
     U["Пользователь<br/>(браузер, ПК/смартфон)"] -->|HTTPS| NG["Nginx<br/>TLS, статика, rate limit"]
     NG --> FE["React SPA<br/>KZ/RU"]
-    NG -->|/api| API["FastAPI<br/>REST API, RBAC, валидация"]
+    NG -->|/api| API["Backend: Java + Spring Boot<br/>REST API, RBAC, импорт,<br/>заказы, уведомления, планировщик"]
     API --> DB[("PostgreSQL<br/>данные бизнесов, RLS")]
-    API --> R[("Redis<br/>очередь задач, кеш")]
     API --> FS[("Файлы импорта<br/>MinIO / том")]
-    R --> W["Celery Workers"]
-    W --> IMP["Import Service<br/>разбор CSV/XLSX"]
-    W --> EXT["External Data Worker<br/>погода, праздники"]
-    W --> ML["ML Service<br/>обучение и прогноз"]
-    W --> ORD["Order Engine<br/>расчёт заказа"]
-    W --> NOT["Notification Service<br/>e-mail, в приложении"]
-    IMP --> DB
-    EXT -->|HTTPS| WAPI["Open-Meteo API"]
-    EXT --> DB
-    ML --> DB
+    API -->|"внутренний REST<br/>POST /train, /predict"| ML["ML-сервис: Python + FastAPI<br/>признаки, обучение, прогноз"]
+    ML -->|"чтение продаж, погоды,<br/>праздников; запись forecast"| DB
     ML --> MR[("Реестр моделей<br/>файлы + model_run")]
-    ORD --> DB
-    NOT -->|SMTP| MAIL["Почтовый сервис"]
+    API -->|HTTPS| WAPI["Open-Meteo API"]
+    API -->|SMTP| MAIL["Почтовый сервис"]
 ```
 
-**Принцип:** модульный монолит. Один репозиторий и один кодовый проект бэкенда, разделённый на модули (`auth`, `catalog`, `imports`, `external`, `forecasting`, `orders`, `notifications`, `analytics`). API и воркеры — один и тот же код, запущенный в разных контейнерах. Это проще микросервисов для команды из 4 человек и позволяет позже выделить ML в отдельный сервис.
+**Принцип:** два сервиса.
+1. **Backend (Java, Spring Boot)** — модульный монолит с пакетами `auth`, `catalog`, `imports`, `external` (погода и праздники), `orders`, `notifications`, `analytics`, `audit`. Это единственная точка входа для фронтенда: всё, что видит пользователь, проходит через него, включая проверку прав.
+2. **ML-сервис (Python, FastAPI)** — внутренний, не доступен из интернета (только внутри сети Docker, с сервисным токеном). Не знает про пользователей и роли: получает задание «обучи / спрогнозируй для бизнеса X, точки Y», читает данные из БД под отдельной учётной записью только с нужными правами и пишет результат в таблицы `forecast` и `model_run`.
+
+Почему не всё на Java: XGBoost и statsmodels для экспериментов удобнее в Python, а ML-часть диплома — это сравнение моделей. Почему не всё на Python: команда планирует бэкенд на Java. Граница между сервисами узкая (2–3 эндпоинта), поэтому это не усложняет проект.
 
 ### Компоненты
 
-| Компонент | Ответственность | Требования |
-|-----------|-----------------|-----------|
-| React SPA | Экраны, графики, i18n, формы | FR-25, NFR-05/06 |
-| FastAPI | REST API, аутентификация (JWT), RBAC, валидация (Pydantic), аудит | FR-01–FR-08, SEC-01–SEC-10 |
-| Import Service | Проверка файла, сопоставление колонок, нормализация, upsert продаж | FR-09–FR-14, SEC-07 |
-| External Data Worker | Ежедневно в 03:00 (Asia/Almaty) загружает погоду по городам точек; ведёт календарь праздников | FR-15–FR-16 |
-| ML Service | Формирует признаки, обучает модель (раз в неделю), строит прогноз (каждую ночь), считает метрики | FR-18–FR-20, FR-26, NFR-01, NFR-09 |
-| Order Engine | Считает рекомендованный заказ и риски нехватки/списания | FR-21–FR-23, FR-27 |
-| Notification Service | Создаёт уведомления, отправляет e-mail | FR-27 |
+| Компонент | Где | Ответственность | Требования |
+|-----------|-----|-----------------|-----------|
+| React SPA | фронтенд | Экраны, графики, i18n, формы | FR-25, NFR-05/06 |
+| Auth / RBAC / Audit | Java | Spring Security: JWT, роли, проверка доступа к точке, журнал аудита | FR-01–FR-04, SEC-01–SEC-10 |
+| Catalog | Java | Точки, товары, поставщики | FR-05–FR-08 |
+| Import | Java | Проверка файла, сопоставление колонок, нормализация, upsert продаж (Apache POI) | FR-09–FR-14, SEC-07 |
+| External Data | Java | Ежедневно в 03:00 (Asia/Almaty) загружает погоду по городам точек; ведёт календарь праздников | FR-15–FR-16 |
+| Forecast Client | Java | Вызывает ML-сервис, следит за статусом задания, повторяет при сбое | FR-19 |
+| ML-сервис | Python | Формирует признаки, обучает модель (раз в неделю), строит прогноз (каждую ночь), считает метрики | FR-18–FR-20, FR-26, NFR-01, NFR-09 |
+| Order Engine | Java | Считает рекомендованный заказ и риски нехватки/списания | FR-21–FR-23, FR-27 |
+| Notifications | Java | Создаёт уведомления, отправляет e-mail | FR-27 |
+
+### Контракт между Java и ML-сервисом
+
+| Метод | Тело запроса | Ответ |
+|-------|--------------|-------|
+| `POST /ml/predict` | `{business_id, location_id, horizon_days: 30}` | `202 {job_id}`; результат пишется в `forecast`, статус в `job` |
+| `POST /ml/train` | `{business_id, algorithm: "xgboost"}` | `202 {job_id}`; новая запись в `model_run` с метриками WAPE/MAE |
+| `GET /ml/jobs/{id}` | — | `{status: queued/running/done/failed, error}` |
+| `GET /ml/health` | — | `200` |
 
 ## 3.3. Основные потоки
 
@@ -63,33 +72,27 @@ flowchart LR
 sequenceDiagram
     actor M as Менеджер
     participant FE as React
-    participant API as FastAPI
-    participant Q as Redis/Celery
-    participant IMP as Import Service
-    participant ML as ML Service
-    participant ORD as Order Engine
+    participant API as Java Backend
+    participant ML as ML-сервис (Python)
     participant DB as PostgreSQL
 
     M->>FE: Загружает sales.xlsx
     FE->>API: POST /imports (файл)
     API->>API: Проверка роли, размера, типа файла
     API->>DB: import_job (status=uploaded)
-    API->>Q: задача parse_import
     API-->>FE: 202 Accepted, job_id
-    Q->>IMP: parse_import
-    IMP->>DB: предпросмотр + ошибки (status=preview)
+    API->>API: @Async разбор файла
+    API->>DB: предпросмотр + ошибки (status=preview)
     M->>FE: Подтверждает сопоставление колонок
     FE->>API: POST /imports/{id}/confirm
-    API->>Q: задача apply_import
-    Q->>IMP: apply_import
-    IMP->>DB: upsert sale, stock_snapshot (status=done)
-    IMP->>Q: задача forecast(location)
-    Q->>ML: forecast(location)
+    API->>DB: upsert sale, stock_snapshot (status=done)
+    API->>ML: POST /ml/predict (business, location)
+    ML-->>API: 202 job_id
     ML->>DB: читает продажи, погоду, праздники
-    ML->>DB: пишет forecast
-    ML->>Q: задача recommend(location)
-    Q->>ORD: recommend(location)
-    ORD->>DB: order_recommendation, notification
+    ML->>DB: пишет forecast, job=done
+    API->>ML: GET /ml/jobs/{id} → done
+    API->>API: Order Engine: расчёт заказа и рисков
+    API->>DB: order_recommendation, notification
     FE->>API: GET /orders/recommendations
     API-->>FE: список «сколько заказать»
 ```
@@ -460,10 +463,10 @@ erDiagram
 | **T**ampering — изменение данных | Подмена количества в заказе через API | Проверка прав на сервере, аудит (SEC-03, SEC-09) |
 | **R**epudiation — отказ от действий | «Я не менял заказ» | Неизменяемый журнал аудита (SEC-09) |
 | **I**nformation disclosure — утечка | Бизнес А видит продажи бизнеса Б (IDOR) | `business_id` + RLS, тесты межтенантного доступа (SEC-04) |
-| **D**enial of service | Загрузка файла 1 ГБ или «zip-бомбы» xlsx | Лимит 10 МБ, лимит строк, обработка в воркере с таймаутом (SEC-07) |
+| **D**enial of service | Загрузка файла 1 ГБ или «zip-бомбы» xlsx | Лимит 10 МБ, лимит строк, асинхронная обработка с таймаутом, потоковое чтение Apache POI (SEC-07) |
 | **E**levation of privilege | Менеджер назначает себе роль owner | Смена ролей только owner, проверка на сервере (SEC-03) |
 
-Границы доверия: браузер ↔ Nginx (TLS) ↔ API ↔ БД (внутренняя сеть Docker, БД не публикуется наружу) ↔ внешний Weather API (только исходящие запросы, ответы валидируются).
+Границы доверия: браузер ↔ Nginx (TLS) ↔ Java API ↔ ML-сервис и БД (внутренняя сеть Docker, ML-сервис и БД не публикуются наружу; Java вызывает ML-сервис с сервисным токеном; у ML-сервиса отдельная учётная запись БД с минимальными правами) ↔ внешний Weather API (только исходящие запросы, ответы валидируются).
 
 ## 3.10. Развёртывание
 
@@ -471,12 +474,10 @@ erDiagram
 flowchart TB
     subgraph VPS["Облачный сервер (VPS в РК) [Допущение]"]
         NGX[nginx:443] --> FEc[frontend]
-        NGX --> APIc[api]
+        NGX --> APIc["api (Java, Spring Boot)"]
         APIc --> PG[(postgres)]
-        APIc --> RD[(redis)]
-        WK[worker] --> PG
-        WK --> RD
-        BT[beat — планировщик] --> RD
+        APIc -->|внутренняя сеть| MLc["ml (Python, FastAPI)"]
+        MLc --> PG
         BK[backup — ежедневный pg_dump, зашифрованный] --> PG
     end
     GH[GitHub Actions: тесты, линтеры, сканирование] -->|образ| VPS
